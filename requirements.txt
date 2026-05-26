@@ -19,7 +19,6 @@ huggingface_hub[cli]
 transformers[accelerate,tiktoken]==4.56.0
 wheel
 setuptools
-modelscope
 ninja
 pandas
 scipy

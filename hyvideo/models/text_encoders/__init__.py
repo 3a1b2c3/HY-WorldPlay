@@ -14,6 +14,8 @@
 # of rights and permissions under this agreement.
 # See the License for the specific language governing permissions and limitations under the License.
 
+import gc
+import glob
 import os
 from copy import deepcopy
 from dataclasses import dataclass
@@ -23,10 +25,26 @@ import torch
 import torch.nn as nn
 
 from transformers import (
+    AutoConfig,
     AutoTokenizer,
     AutoModel,
 )
 from transformers.utils import ModelOutput
+
+
+def _mem_snapshot() -> str:
+    """Human-readable RAM + CUDA memory snapshot for load-time logging."""
+    try:
+        import psutil
+        vmem = psutil.virtual_memory()
+        ram = f"RAM used {vmem.used/1e9:.1f}/{vmem.total/1e9:.1f}GB ({vmem.percent}%)"
+    except Exception:
+        ram = "RAM ?"
+    if torch.cuda.is_available():
+        cuda = f"CUDA alloc {torch.cuda.memory_allocated()/1e9:.2f}GB reserved {torch.cuda.memory_reserved()/1e9:.2f}GB"
+    else:
+        cuda = "CUDA n/a"
+    return f"{ram} | {cuda}"
 
 
 def use_default(value, default):
@@ -107,7 +125,53 @@ def load_text_encoder(
             raise ValueError(f"Unsupported text encoder type: {text_encoder_type}")
         text_encoder_path = TEXT_ENCODER_PATH[text_encoder_type]
 
-    text_encoder = AutoModel.from_pretrained(text_encoder_path, low_cpu_mem_usage=True)
+    # Windows + torch 2.8 + sm_120 segfaults inside transformers' meta-init
+    # loader (param = param[...] at modeling_utils.py:813 then param.to(dtype)
+    # at :815). The safetensors mmap'd source storage gets unmapped or
+    # competes for virtual address space with already-resident mmaps and
+    # torch dereferences a freed/invalid page. Workaround stack:
+    #
+    #   1. Reclaim RAM / CUDA before the load so the OS has room for new
+    #      mmap regions.
+    #   2. Force device_map="cpu" so transformers doesn't issue a
+    #      cuda<->cpu copy mid-shard, which makes the mmap-lifetime bug
+    #      more likely to fire. The pipeline moves the encoder to CUDA
+    #      later via `.to(device)` below.
+    #   3. Pin dtype to bf16 matching the on-disk storage so the cast at
+    #      :815 is a no-op.
+    #   4. Log RAM + CUDA before/after so when this STILL crashes we have
+    #      a memory-pressure snapshot, not just a stack trace.
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if logger is not None:
+        logger.info(f"[text_encoder] pre-load: {_mem_snapshot()}")
+    else:
+        print(f"[text_encoder] pre-load: {_mem_snapshot()}", flush=True)
+
+    # NOTE: transformers 4.49 requires `device_map` to come with
+    # low_cpu_mem_usage=True (i.e. meta-init path). We want the OPPOSITE
+    # of meta-init, so we set low_cpu_mem_usage=False and let it default
+    # to CPU. The .to(device) call below moves to CUDA after the load.
+    # `torch_dtype` is the 4.49 name; `dtype` was added later.
+    # Force CPU device during Qwen2.5-VL module construction. Without this,
+    # if CUDA has already been initialised by an earlier model load, torch's
+    # default device for `torch.empty(...)` inside Linear.__init__ becomes
+    # cuda:0 -- and on Blackwell (sm_120) with torch 2.8 some init op
+    # (kaiming_uniform_?) segfaults during the module-tree construction.
+    # `with torch.device('cpu')` pins default_device to CPU just for the
+    # construction; the pipeline moves the encoder to GPU later via `.to`.
+    with torch.device("cpu"):
+        text_encoder = AutoModel.from_pretrained(
+            text_encoder_path,
+            low_cpu_mem_usage=False,
+            torch_dtype=torch.bfloat16,
+        )
+
+    if logger is not None:
+        logger.info(f"[text_encoder] post-load: {_mem_snapshot()}")
+    else:
+        print(f"[text_encoder] post-load: {_mem_snapshot()}", flush=True)
 
     if hasattr(text_encoder, "language_model"):
         text_encoder = text_encoder.language_model

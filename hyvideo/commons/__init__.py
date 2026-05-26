@@ -237,6 +237,13 @@ def maybe_fallback_attn_mode(attn_mode, infer_state=None, block_idx=None):
 def auto_offload_model(models, device, enabled=True):
     from diffusers.hooks.group_offloading import _is_group_offload_enabled
 
+    # Coerce None to [] up front. Callers pass `pipe.vision_encoder` directly,
+    # and on Windows we proceed-without-vision-encoder when SigLIP is missing,
+    # so vision_encoder is None. Without this guard, `for model in models`
+    # below blows up with "NoneType is not iterable" even though the inner
+    # `if model is not None` would have handled per-element None fine.
+    if models is None:
+        models = []
     if enabled:
         if isinstance(models, nn.Module):
             models = [models]

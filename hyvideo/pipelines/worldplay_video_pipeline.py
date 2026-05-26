@@ -1715,10 +1715,15 @@ class HunyuanVideo_1_5_Pipeline(DiffusionPipeline):
         device = self.execution_device
 
         if get_rank() == 0:
+            import sys as _dbg_sys
+            print(
+                f"[DEBUG pipe.__call__] entered; stdout encoding={getattr(_dbg_sys.stdout, 'encoding', '?')}",
+                flush=True,
+            )
             print(
                 "\n"
                 f"{'=' * 60}\n"
-                f"🎬  HunyuanVideo Generation Task\n"
+                f"[*]  HunyuanVideo Generation Task\n"
                 f"{'-' * 60}\n"
                 f"User Prompt:               {user_prompt}\n"
                 f"Rewritten Prompt:          {prompt if prompt_rewrite else '<disabled>'}\n"
@@ -2072,10 +2077,15 @@ class HunyuanVideo_1_5_Pipeline(DiffusionPipeline):
             )
 
         vae_inference_config = cls.get_vae_inference_config()
+        # Windows + torch 2.8 + sm_120: low_cpu_mem_usage=True triggers
+        # diffusers' meta-init + safetensors-mmap path that segfaults at
+        # model_loading_utils.py:256 load_model_dict_into_meta. Use eager load
+        # (low_cpu_mem_usage=False) so all shards are read into RAM first; the
+        # mmap'd region is closed before any tensor copy happens.
         transformer = HunyuanVideo_1_5_DiffusionTransformer.from_pretrained(
             os.path.join(cached_folder, "transformer", transformer_version),
             torch_dtype=transformer_dtype,
-            low_cpu_mem_usage=True,
+            low_cpu_mem_usage=False,
         )
 
         transformer.add_action_parameters()
@@ -2100,9 +2110,11 @@ class HunyuanVideo_1_5_Pipeline(DiffusionPipeline):
             )
             quantizer.convert_linear(transformer)
 
+        # Force eager-load (same Windows mmap fix as transformer above).
         vae = hunyuanvideo_15_vae_w_cache.AutoencoderKLConv3D.from_pretrained(
             os.path.join(cached_folder, "vae"),
             torch_dtype=vae_inference_config["dtype"],
+            low_cpu_mem_usage=False,
         ).to(device)
         scheduler = FlowMatchDiscreteScheduler.from_pretrained(
             os.path.join(cached_folder, "scheduler")
@@ -2122,13 +2134,21 @@ class HunyuanVideo_1_5_Pipeline(DiffusionPipeline):
                 )
             transformer.set_attn_mode("flex-block-attn")
 
+        import time as _dbg_time
+        _dbg_t0 = _dbg_time.perf_counter()
+        def _dbg(msg):
+            print(f"[DEBUG pipeline +{_dbg_time.perf_counter()-_dbg_t0:6.1f}s] {msg}", flush=True)
+        _dbg("transformer + VAE + scheduler done. Loading byT5 ...")
         byt5_kwargs, prompt_format = cls._load_byt5(
             cached_folder, True, 256, device=device
         )
+        _dbg("byT5 done. Loading text encoder (Qwen2.5-VL) ...")
         text_encoder, text_encoder_2 = cls._load_text_encoders(
             cached_folder, device=device
         )
+        _dbg("text encoder done. Loading vision encoder (siglip) ...")
         vision_encoder = cls._load_vision_encoder(cached_folder, device=device)
+        _dbg("vision encoder done -- all components loaded")
 
         group_offloading_kwargs = {
             "onload_device": torch.device("cuda"),
@@ -2221,19 +2241,50 @@ class HunyuanVideo_1_5_Pipeline(DiffusionPipeline):
 
     @classmethod
     def _load_vision_encoder(cls, pretrained_model_name_or_path, device):
+        """Load the SigLIP vision encoder for image-conditioned generation.
+
+        If the encoder files weren't downloaded (e.g. user ran
+        download_models.py with --skip_vision_encoder because they don't
+        have FLUX.1-Redux-dev access), return None instead of crashing.
+        Downstream code paths in this pipeline already guard with
+        `if self.vision_encoder is not None`, so the pipeline degrades to
+        text-only conditioning without I2V augmentation.
+        """
         vision_encoder_path = f"{pretrained_model_name_or_path}/vision_encoder/siglip"
         if not os.path.exists(vision_encoder_path):
-            msg = f"{vision_encoder_path} not found. Please refer to checkpoints-download.md."
-            loguru.logger.error(msg)
-            raise FileNotFoundError(msg)
-        vision_encoder = VisionEncoder(
-            vision_encoder_type="siglip",
-            vision_encoder_precision="fp16",
-            vision_encoder_path=vision_encoder_path,
-            processor_type=None,
-            processor_path=None,
-            output_key=None,
-            logger=logger,
-            device=device,
-        )
+            loguru.logger.warning(
+                f"{vision_encoder_path} not found — proceeding without vision "
+                "encoder (no image augmentation). Download SigLIP from "
+                "FLUX.1-Redux-dev for full I2V quality."
+            )
+            return None
+        # Verify the processor config the SigLIP loader actually needs.
+        # If feature_extractor/preprocessor_config.json is missing, the
+        # underlying transformers loader will explode with an OSError; we
+        # downgrade to a warning + skip so the rest of the pipeline runs.
+        required = os.path.join(vision_encoder_path, "feature_extractor",
+                                "preprocessor_config.json")
+        if not os.path.exists(required):
+            loguru.logger.warning(
+                f"{required} missing (SigLIP download incomplete) — "
+                "proceeding without vision encoder."
+            )
+            return None
+        try:
+            vision_encoder = VisionEncoder(
+                vision_encoder_type="siglip",
+                vision_encoder_precision="fp16",
+                vision_encoder_path=vision_encoder_path,
+                processor_type=None,
+                processor_path=None,
+                output_key=None,
+                logger=logger,
+                device=device,
+            )
+        except OSError as e:
+            loguru.logger.warning(
+                f"Vision encoder construction failed ({e}); proceeding "
+                "without it."
+            )
+            return None
         return vision_encoder

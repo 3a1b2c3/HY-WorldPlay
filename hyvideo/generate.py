@@ -15,12 +15,14 @@
 # See the License for the specific language governing permissions and limitations under the License.
 
 import os
+import time
 
 if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 import loguru
 import torch
+import torch.distributed as dist
 import argparse
 import einops
 import imageio
@@ -28,13 +30,33 @@ import json
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from PIL import Image, ImageDraw, ImageFont
-from moviepy.editor import VideoFileClip, VideoClip
+# moviepy.editor validates the ffmpeg binary at import time via subprocess.
+# On Windows this can hang for minutes (AV scan / slow file resolution) and
+# blocks every run.bat invocation even when SR / video-input paths aren't
+# exercised. Defer the import to the two call sites (lines ~633 + ~690).
 
 from hyvideo.pipelines.worldplay_video_pipeline import HunyuanVideo_1_5_Pipeline
 from hyvideo.commons.parallel_states import initialize_parallel_state
 from hyvideo.commons.infer_state import initialize_infer_state
 from hyvideo.generate_custom_trajectory import generate_camera_trajectory_local
 
+# initialize_parallel_state -> init_device_mesh -> _get_or_create_default_group
+# blows up with ZeroDivisionError on Windows single-GPU because the implicit
+# default-group bootstrap can't enumerate devices.  Pre-initialize the process
+# group ourselves with gloo (no libuv needed) before the mesh call.
+if not dist.is_initialized():
+    _world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    _rank = int(os.environ.get("RANK", "0"))
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29500")
+    # gloo works on Windows; nccl/libuv don't ship in the Windows wheel.
+    # For single-process inference the backend choice doesn't affect throughput.
+    dist.init_process_group(
+        backend="gloo",
+        world_size=_world_size,
+        rank=_rank,
+        init_method=f"tcp://{os.environ['MASTER_ADDR']}:{os.environ['MASTER_PORT']}",
+    )
 parallel_dims = initialize_parallel_state(sp=int(os.environ.get("WORLD_SIZE", "1")))
 torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
 
@@ -612,6 +634,7 @@ def add_keyboard_overlay_to_video(video_path, output_path, actions_timeline):
         actions_timeline: list of action dicts, one per frame
     """
     try:
+        from moviepy.editor import VideoFileClip, VideoClip  # noqa: F401
         video = VideoFileClip(video_path)
         width, height = video.size
         fps = video.fps
@@ -718,6 +741,12 @@ def generate_video(args):
     else:
         raise ValueError(f"Unsupported dtype: {args.dtype}. Must be 'bf16' or 'fp32'")
 
+    import time as _dbg_time
+    _dbg_t0 = _dbg_time.perf_counter()
+    def _dbg(msg):
+        print(f"[DEBUG +{_dbg_time.perf_counter()-_dbg_t0:6.1f}s] {msg}", flush=True)
+
+    _dbg("calling HunyuanVideo_1_5_Pipeline.create_pipeline ...")
     pipe = HunyuanVideo_1_5_Pipeline.create_pipeline(
         pretrained_model_name_or_path=args.model_path,
         transformer_version=transformer_version,
@@ -728,6 +757,7 @@ def generate_video(args):
         transformer_dtype=transformer_dtype,
         action_ckpt=args.action_ckpt,
     )
+    _dbg("create_pipeline returned -- pipeline built and on device")
 
     extra_kwargs = {}
     if task == "i2v":
@@ -745,6 +775,14 @@ def generate_video(args):
     if task == "i2v":
         extra_kwargs["reference_image"] = args.image_path
 
+    rank0_log(
+        f"Inference start: video_length={args.video_length}, "
+        f"num_inference_steps={args.num_inference_steps}, model_type={args.model_type}, "
+        f"few_step={args.few_step}, enable_sr={enable_sr}, "
+        f"resolution={args.height}x{args.width}",
+        "INFO",
+    )
+    _t_inf_start = time.perf_counter()
     out = pipe(
         enable_sr=enable_sr,
         prompt=args.prompt,
@@ -767,6 +805,26 @@ def generate_video(args):
         user_width=args.width,
         transformer_resident_ar_rollout=args.transformer_resident_ar_rollout,
         **extra_kwargs,
+    )
+    # Sync CUDA before stopping the clock so we measure full device-side
+    # work rather than the async launch return (matters when the last
+    # kernel chunk is still in-flight when pipe() returns).
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    _inf_s = time.perf_counter() - _t_inf_start
+    _fps = args.video_length / max(_inf_s, 1e-9)
+    _ms_per_step = (_inf_s * 1000.0) / max(args.num_inference_steps, 1)
+    # AR-mode chunk size in pixel frames: 4 latents * temporal-stride (4 for
+    # the HV-1.5 VAE) = 16 frames per generated chunk. Bidirectional mode
+    # treats the whole clip as one block so chunk_fps == fps.
+    _frames_per_chunk = 16 if args.model_type == "ar" else args.video_length
+    _chunks = max(1, args.video_length // _frames_per_chunk)
+    _ms_per_chunk = (_inf_s * 1000.0) / _chunks
+    rank0_log(
+        f"Inference done : {_inf_s:.2f}s for {args.video_length} frames -> "
+        f"{_fps:.2f} fps  (step={_ms_per_step:.0f}ms x {args.num_inference_steps}; "
+        f"chunk={_ms_per_chunk:.0f}ms x {_chunks})",
+        "INFO",
     )
 
     # save video
